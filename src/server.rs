@@ -13,6 +13,7 @@ use rmcp::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use std::{path::PathBuf, time::Duration};
 use uuid::Uuid;
 
@@ -84,6 +85,18 @@ pub struct GetScreenArgs {
     /// If true, include per-cell fg/bg colors in the response.
     #[serde(default)]
     pub include_styles: bool,
+    /// If true, attach the pixels of each visible kitty-graphics placement
+    /// as PNG image content (cropped to the placement's source rect).
+    /// Placement metadata is always returned in `images`.
+    #[serde(default)]
+    pub include_images: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetImageArgs {
+    pub session_id: String,
+    /// Kitty-graphics image id (from `images[].image_id` in `get_screen`).
+    pub image_id: u32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -163,14 +176,45 @@ impl VtermServer {
         ok_json(&out)
     }
 
-    #[tool(description = "Snapshot the current screen of a session (text grid + cursor).")]
+    #[tool(
+        description = "Snapshot the current screen of a session (text grid + cursor). Kitty-graphics image placements are listed in `images`; set `include_images` to also receive their pixels as PNG image content."
+    )]
     async fn get_screen(
         &self,
         Parameters(args): Parameters<GetScreenArgs>,
     ) -> Result<CallToolResult, McpError> {
         let h = self.registry.get(&args.session_id).map_err(err_to_mcp)?;
-        let dump = h.get_screen(args.include_styles).await.map_err(err_to_mcp)?;
-        ok_json(&dump)
+        let mut dump = h
+            .get_screen(args.include_styles, args.include_images)
+            .await
+            .map_err(err_to_mcp)?;
+        let image_data = std::mem::take(&mut dump.image_data);
+        let mut content = vec![Content::text(
+            serde_json::to_string_pretty(&dump).map_err(err_to_mcp)?,
+        )];
+        for img in image_data {
+            content.push(Content::text(format!(
+                "image_id={} placement_id={}",
+                img.image_id, img.placement_id
+            )));
+            content.push(Content::image(BASE64.encode(&img.png), "image/png"));
+        }
+        Ok(CallToolResult::success(content))
+    }
+
+    #[tool(
+        description = "Fetch a kitty-graphics image stored in a session's terminal as a full, uncropped PNG. Get ids from `images[].image_id` in `get_screen`."
+    )]
+    async fn get_image(
+        &self,
+        Parameters(args): Parameters<GetImageArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let h = self.registry.get(&args.session_id).map_err(err_to_mcp)?;
+        let (info, png) = h.get_image(args.image_id).await.map_err(err_to_mcp)?;
+        Ok(CallToolResult::success(vec![
+            Content::text(serde_json::to_string_pretty(&info).map_err(err_to_mcp)?),
+            Content::image(BASE64.encode(&png), "image/png"),
+        ]))
     }
 
     #[tool(

@@ -1,6 +1,7 @@
 use crate::{
     cast::CastWriter,
     error::{Result, VtermError},
+    images::{self, CELL_HEIGHT_PX, CELL_WIDTH_PX, ImageInfo},
     keys::KeyPress,
     screen::{self, ScreenDump},
 };
@@ -11,7 +12,8 @@ use libghostty_vt::{
     render::{CellIterator, RenderState, RowIterator},
     terminal::{
         ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
-        PrimaryDeviceAttributes, SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+        PrimaryDeviceAttributes, SecondaryDeviceAttributes, SizeReportSize,
+        TertiaryDeviceAttributes,
     },
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -55,7 +57,12 @@ pub struct WaitMatch {
 pub enum Cmd {
     GetScreen {
         include_styles: bool,
+        include_images: bool,
         reply: oneshot::Sender<Result<ScreenDump>>,
+    },
+    GetImage {
+        image_id: u32,
+        reply: oneshot::Sender<Result<(ImageInfo, Vec<u8>)>>,
     },
     SendKeys {
         keys: Vec<KeyPress>,
@@ -154,9 +161,19 @@ impl SessionHandle {
             .map_err(|_| VtermError::SessionClosed)
     }
 
-    pub async fn get_screen(&self, include_styles: bool) -> Result<ScreenDump> {
+    pub async fn get_screen(
+        &self,
+        include_styles: bool,
+        include_images: bool,
+    ) -> Result<ScreenDump> {
         let (tx, rx) = oneshot::channel();
-        self.send(Cmd::GetScreen { include_styles, reply: tx }).await?;
+        self.send(Cmd::GetScreen { include_styles, include_images, reply: tx }).await?;
+        rx.await.map_err(|_| VtermError::SessionClosed)?
+    }
+
+    pub async fn get_image(&self, image_id: u32) -> Result<(ImageInfo, Vec<u8>)> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::GetImage { image_id, reply: tx }).await?;
         rx.await.map_err(|_| VtermError::SessionClosed)?
     }
 
@@ -215,8 +232,8 @@ pub fn spawn_session(p: StartParams) -> Result<SessionHandle> {
         .openpty(PtySize {
             rows: p.rows,
             cols: p.cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: p.cols.saturating_mul(CELL_WIDTH_PX as u16),
+            pixel_height: p.rows.saturating_mul(CELL_HEIGHT_PX as u16),
         })
         .map_err(|e| VtermError::Other(format!("openpty: {e}")))?;
 
@@ -326,6 +343,29 @@ fn run_session(
         rows,
         max_scrollback: 1000,
     })?;
+    // Give the terminal a virtual cell size so kitty graphics placements can
+    // be mapped between pixels and cells, and size reports include pixels.
+    terminal.resize(cols, rows, CELL_WIDTH_PX, CELL_HEIGHT_PX)?;
+
+    // Enable the kitty graphics protocol. PNG decoding is a thread-local
+    // hook, so install it on this (the terminal-owning) thread.
+    images::install_png_decoder()?;
+    terminal
+        .set_kitty_image_storage_limit(images::STORAGE_LIMIT_BYTES)?
+        .set_kitty_image_from_file_allowed(true)?
+        .set_kitty_image_from_temp_file_allowed(true)?
+        .set_kitty_image_from_shared_mem_allowed(true)?;
+
+    // Answer XTWINOPS size queries (CSI 14/16/18 t) with the virtual pixel
+    // geometry, so image tools that ask the terminal directly size correctly.
+    terminal.on_size(move |_t| {
+        Some(SizeReportSize {
+            rows,
+            columns: cols,
+            cell_width: CELL_WIDTH_PX,
+            cell_height: CELL_HEIGHT_PX,
+        })
+    })?;
     // Provide a pty_write effect so queries from TUI apps (DA1, size reports, etc.)
     // get answered back down the pipe.
     //
@@ -339,17 +379,16 @@ fn run_session(
         }
     })?;
 
-    // Advertise SIXEL in DA1 so TUIs that probe will try sixel output.
-    // Kitty graphics protocol is not advertised via DA1 (apps detect it via
-    // terminfo/XTGETTCAP or the APC query); libghostty-vt parses those
-    // sequences cleanly regardless.
+    // Do not advertise SIXEL: libghostty-vt does not implement it, so apps
+    // that probe DA1 would send image data that is silently dropped. Kitty
+    // graphics is not advertised via DA1 either; apps detect it with the
+    // kitty APC query (`a=q`), which libghostty-vt answers.
     terminal.on_device_attributes(move |_t| {
         Some(DeviceAttributes {
             primary: PrimaryDeviceAttributes::new(
                 ConformanceLevel::VT420,
-                [
+                &[
                     DeviceAttributeFeature::COLUMNS_132,
-                    DeviceAttributeFeature::SIXEL,
                     DeviceAttributeFeature::ANSI_COLOR,
                 ],
             ),
@@ -416,10 +455,14 @@ fn run_session(
                     fail_pending(&mut pending, VtermError::SessionClosed);
                     break;
                 }
-                Ok(Cmd::GetScreen { include_styles, reply }) => {
+                Ok(Cmd::GetScreen { include_styles, include_images, reply }) => {
                     let dump = screen::snapshot(
-                        &terminal, &mut render_state, &mut row_it, &mut cell_it, include_styles);
+                        &terminal, &mut render_state, &mut row_it, &mut cell_it,
+                        include_styles, include_images);
                     let _ = reply.send(dump);
+                }
+                Ok(Cmd::GetImage { image_id, reply }) => {
+                    let _ = reply.send(images::fetch(&terminal, image_id));
                 }
                 Ok(Cmd::SendText { text, reply }) => {
                     let res = writer.write_all(text.as_bytes())
@@ -462,7 +505,7 @@ fn run_session(
                 Ok(Cmd::WaitForText { pattern, regex, deadline, reply }) => {
                     // Check immediately first.
                     if let Ok(dump) = screen::snapshot(
-                        &terminal, &mut render_state, &mut row_it, &mut cell_it, false) {
+                        &terminal, &mut render_state, &mut row_it, &mut cell_it, false, false) {
                         if let Some((row, col, m)) = screen::find(&dump.lines, &pattern, regex) {
                             let _ = reply.send(Ok(WaitMatch { row, col, matched: m }));
                             continue;
@@ -523,7 +566,7 @@ fn resolve_pending<'a>(
     if pending.is_empty() {
         return;
     }
-    let Ok(dump) = screen::snapshot(terminal, render_state, row_it, cell_it, false) else {
+    let Ok(dump) = screen::snapshot(terminal, render_state, row_it, cell_it, false, false) else {
         return;
     };
     let mut i = 0;

@@ -1,4 +1,7 @@
-use crate::error::Result;
+use crate::{
+    error::Result,
+    images::{self, EncodedImage, ImagePlacement},
+};
 use libghostty_vt::{
     Terminal,
     render::{CellIterator, RenderState, RowIterator},
@@ -14,11 +17,17 @@ pub struct ScreenDump {
     pub lines: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cells: Option<Vec<StyledCell>>,
-    /// Row indices that contain a kitty-graphics virtual placeholder.
-    /// Non-empty means the TUI drew one or more images; actual image bytes
-    /// are not retrievable from libghostty-vt 0.1.x.
+    /// Row indices that contain kitty-graphics unicode placeholder cells
+    /// (where virtual placements are drawn).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub image_rows: Vec<u16>,
+    /// Kitty-graphics placements on the active screen.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePlacement>,
+    /// PNG payloads for visible placements (only when requested). Returned
+    /// to the client as separate image content blocks, not in the JSON.
+    #[serde(skip)]
+    pub image_data: Vec<EncodedImage>,
 }
 
 #[derive(Debug, Serialize, Clone, Copy)]
@@ -53,6 +62,7 @@ pub fn snapshot<'a>(
     row_it: &mut RowIterator<'a>,
     cell_it: &mut CellIterator<'a>,
     include_styles: bool,
+    include_images: bool,
 ) -> Result<ScreenDump> {
     let snap = render_state.update(terminal)?;
     let cols = snap.cols()?;
@@ -108,6 +118,8 @@ pub fn snapshot<'a>(
         row_idx = row_idx.saturating_add(1);
     }
 
+    let (images, image_data) = images::collect(terminal, include_images)?;
+
     Ok(ScreenDump {
         cols,
         rows,
@@ -115,6 +127,8 @@ pub fn snapshot<'a>(
         lines,
         cells: if include_styles { Some(cells) } else { None },
         image_rows,
+        images,
+        image_data,
     })
 }
 

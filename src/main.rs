@@ -1,5 +1,6 @@
 mod cast;
 mod error;
+mod images;
 mod keys;
 mod registry;
 mod screen;

@@ -12,14 +12,17 @@ terminal engine), and exposes tools to read the rendered screen and send keys.
 | `start_session` | Spawn a child on a PTY. Returns `{ session_id }`. |
 | `stop_session` | Kill + reap the child. |
 | `list_sessions` | Enumerate active sessions. |
-| `get_screen` | Snapshot the current viewport (text lines + cursor, optional per-cell styles). |
+| `get_screen` | Snapshot the current viewport (text lines + cursor, optional per-cell styles, kitty image placements; optionally their pixels as PNG). |
+| `get_image` | Fetch a kitty-graphics image by id as a full PNG. |
 | `send_keys` | Send named keys (`Enter`, `C-c`, `M-x`, `Up`, `F1`, …) and/or raw text. |
 | `wait_for_text` | Block until a substring or regex appears on screen. |
 
 ## Build
 
-Requires Zig 0.15.x on `PATH` (used by `libghostty-vt-sys` to build the native
-VT engine) and Rust ≥ 1.93.
+Requires Zig 0.15.2 on `PATH` (used by `libghostty-vt-sys` to build the native
+VT engine; newer Zig releases are rejected by Ghostty's build) and Rust ≥ 1.93.
+libghostty-vt is linked statically, so the binary has no runtime library
+dependency.
 
 ```sh
 cargo build --release
@@ -47,12 +50,3 @@ accepted.
 ```sh
 cargo test --release
 ```
-
-## Future work
-
-- **Image retrieval for kitty graphics / sixel.** libghostty-vt 0.1.x parses
-  these sequences and reports a "kitty virtual placeholder" flag per row, but
-  does not expose the image pixel data through its C API. Ghostty 1.4.0 is
-  tracked to add the missing image APIs — see
-  <https://github.com/ghostty-org/ghostty/milestone/12>. Once available, extend
-  `get_screen` to return image payloads instead of just the placeholder flag.
